@@ -2,6 +2,8 @@ package foodgroup
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -742,6 +744,8 @@ func TestBuddyNotifier_BroadcastBuddyArrived(t *testing.T) {
 					AllRelationships(matchContext(), params.screenName, params.filter).
 					Return(params.result, params.err)
 			}
+			sessionRetriever := newMockSessionRetriever(t)
+			sessionRetriever.EXPECT().RetrieveSession(tc.screenName).Return(nil).Maybe()
 			messageRelayer := newMockMessageRelayer(t)
 			for _, params := range tc.mockParams.relayToScreenNamesParams {
 				messageRelayer.EXPECT().
@@ -751,6 +755,7 @@ func TestBuddyNotifier_BroadcastBuddyArrived(t *testing.T) {
 			svc := buddyNotifier{
 				relationshipFetcher: relationshipFetcher,
 				messageRelayer:      messageRelayer,
+				sessionRetriever:    sessionRetriever,
 			}
 
 			err := svc.BroadcastBuddyArrived(context.Background(), tc.screenName, tc.userInfo)
@@ -858,6 +863,8 @@ func TestBuddyService_BroadcastDeparture(t *testing.T) {
 					AllRelationships(matchContext(), params.screenName, params.filter).
 					Return(params.result, params.err)
 			}
+			sessionRetriever := newMockSessionRetriever(t)
+			sessionRetriever.EXPECT().RetrieveSession(tc.screenName).Return(nil).Maybe()
 			messageRelayer := newMockMessageRelayer(t)
 			for _, params := range tc.mockParams.relayToScreenNamesParams {
 				messageRelayer.EXPECT().
@@ -866,6 +873,7 @@ func TestBuddyService_BroadcastDeparture(t *testing.T) {
 			svc := buddyNotifier{
 				relationshipFetcher: relationshipFetcher,
 				messageRelayer:      messageRelayer,
+				sessionRetriever:    sessionRetriever,
 			}
 
 			err := svc.BroadcastBuddyDeparted(context.Background(), tc.screenName)
@@ -1282,6 +1290,131 @@ func Test_buddyNotifier_BroadcastVisibility(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+func Test_buddyNotifier_visibility(t *testing.T) {
+	me := state.NewIdentScreenName("me")
+	listed, hidden, friend := state.NewIdentScreenName("listed"), state.NewIdentScreenName("hidden"), state.NewIdentScreenName("friend")
+	const online, invisible = wire.OServiceUserStatusAway, wire.OServiceUserStatusAway | wire.OServiceUserStatusInvisible
+
+	arrived := mock.MatchedBy(func(msg wire.SNACMessage) bool {
+		body, ok := msg.Body.(wire.SNAC_0x03_0x0B_BuddyArrived)
+		status, _ := body.Uint32BE(wire.OServiceUserInfoStatus)
+		return ok && body.ScreenName == "me" && status == online
+	})
+	departed := mock.MatchedBy(func(msg wire.SNACMessage) bool {
+		body, ok := msg.Body.(wire.SNAC_0x03_0x0C_BuddyDeparted)
+		return ok && body.ScreenName == "me"
+	})
+	names := func(names ...state.IdentScreenName) []state.IdentScreenName { return names }
+
+	tests := []struct {
+		name     string
+		status   uint32
+		offline  bool
+		filter   []state.IdentScreenName
+		call     func(s buddyNotifier, sess *state.Session, filter []state.IdentScreenName) error
+		arrived  []state.IdentScreenName
+		departed []state.IdentScreenName
+	}{
+		{name: "arrival of an online user", status: online, call: callArrived, arrived: names(listed, friend)},
+		{name: "arrival of an invisible user", status: invisible, call: callArrived, arrived: names(listed)},
+		{name: "status change of an online user", status: online, call: callPresence, arrived: names(listed, friend)},
+		{name: "status change to invisible", status: invisible, call: callPresence, arrived: names(listed), departed: names(friend)},
+		{name: "list change of an online user", status: online, call: callPresence, filter: names(hidden), departed: names(hidden)},
+		{name: "list change of an invisible user", status: invisible, call: callPresence, filter: names(listed), arrived: names(listed)},
+		{name: "departure of an invisible user with an open session", status: invisible, call: callDeparted, departed: names(listed)},
+		{name: "departure of an invisible user after the session closed", status: invisible, offline: true, call: callDeparted, departed: names(listed, hidden, friend)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newTestInstance("me").Session()
+			sess.Instances()[0].SetUserStatusBitmask(tc.status)
+			sess.SetVisibilityLists(names(listed), names(hidden))
+			retriever := newMockSessionRetriever(t)
+			if tc.offline {
+				retriever.EXPECT().RetrieveSession(me).Return(nil).Maybe()
+			} else {
+				retriever.EXPECT().RetrieveSession(me).Return(sess).Maybe()
+			}
+			related := tc.filter
+			if related == nil {
+				related = names(listed, hidden, friend)
+			}
+			var relationships []state.Relationship
+			for _, user := range related {
+				relationships = append(relationships, state.Relationship{User: user, IsOnTheirList: true})
+			}
+			fetcher, relayer := newMockRelationshipFetcher(t), newMockMessageRelayer(t)
+			fetcher.EXPECT().AllRelationships(mock.Anything, me, tc.filter).Return(relationships, nil)
+			if tc.arrived != nil {
+				relayer.EXPECT().RelayToScreenNames(mock.Anything, tc.arrived, arrived).Once()
+			}
+			if tc.departed != nil {
+				relayer.EXPECT().RelayToScreenNames(mock.Anything, tc.departed, departed).Once()
+			}
+			svc := buddyNotifier{relationshipFetcher: fetcher, messageRelayer: relayer, sessionRetriever: retriever}
+			assert.NoError(t, tc.call(svc, sess, tc.filter))
+			assert.True(t, tc.offline || sess.Invisible() == (tc.status == invisible))
+		})
+	}
+
+	t.Run("viewers sign on", func(t *testing.T) {
+		sess := newTestInstance("me").Session()
+		sess.Instances()[0].SetUserStatusBitmask(invisible)
+		sess.SetVisibilityLists(names(listed), names(hidden))
+		for viewer, sees := range map[state.DisplayScreenName]bool{"listed": true, "hidden": false, "friend": false} {
+			fetcher, relayer, retriever := newMockRelationshipFetcher(t), newMockMessageRelayer(t), newMockSessionRetriever(t)
+			fetcher.EXPECT().AllRelationships(mock.Anything, viewer.IdentScreenName(), mock.Anything).
+				Return([]state.Relationship{{User: me, IsOnYourList: true}}, nil)
+			retriever.EXPECT().RetrieveSession(me).Return(sess)
+			if sees {
+				relayer.EXPECT().RelayToScreenName(mock.Anything, viewer.IdentScreenName(), arrived).Once()
+			}
+			svc := buddyNotifier{relationshipFetcher: fetcher, messageRelayer: relayer, sessionRetriever: retriever}
+			assert.NoError(t, svc.BroadcastVisibility(context.Background(), newTestInstance(viewer), nil, false))
+		}
+	})
+}
+
+func Test_buddyNotifier_departureOnSessionClose(t *testing.T) {
+	friend := state.NewIdentScreenName("friend")
+	for _, status := range []uint32{wire.OServiceUserStatusAvailable, wire.OServiceUserStatusInvisible} {
+		t.Run(fmt.Sprintf("status 0x%X", status), func(t *testing.T) {
+			fetcher, relayer := newMockRelationshipFetcher(t), newMockMessageRelayer(t)
+			fetcher.EXPECT().AllRelationships(mock.Anything, state.NewIdentScreenName("me"), mock.Anything).
+				Return([]state.Relationship{{User: friend, IsOnTheirList: true}}, nil)
+			relayer.EXPECT().
+				RelayToScreenNames(mock.Anything, []state.IdentScreenName{friend}, buddyDepartedMsg(state.NewIdentScreenName("me"))).
+				Once()
+
+			sessions := state.NewInMemorySessionManager(slog.Default())
+			svc := buddyNotifier{relationshipFetcher: fetcher, messageRelayer: relayer, sessionRetriever: sessions}
+			instance, err := sessions.AddSession(context.Background(), "me", false, func(sess *state.Session) {
+				sess.OnSessionClose(func() {
+					assert.NoError(t, svc.BroadcastBuddyDeparted(context.Background(), sess.IdentScreenName()))
+				})
+			})
+			assert.NoError(t, err)
+			instance.SetSignonComplete()
+			instance.SetUserStatusBitmask(status)
+			assert.NotNil(t, sessions.RetrieveSession(state.NewIdentScreenName("me")))
+
+			instance.CloseInstance()
+		})
+	}
+}
+
+func callArrived(s buddyNotifier, sess *state.Session, _ []state.IdentScreenName) error {
+	return s.BroadcastBuddyArrived(context.Background(), sess.IdentScreenName(), sess.TLVUserInfo())
+}
+
+func callPresence(s buddyNotifier, sess *state.Session, viewers []state.IdentScreenName) error {
+	return s.BroadcastPresence(context.Background(), sess, viewers)
+}
+
+func callDeparted(s buddyNotifier, sess *state.Session, _ []state.IdentScreenName) error {
+	return s.BroadcastBuddyDeparted(context.Background(), sess.IdentScreenName())
 }
 
 func newBuddyDepartedNotif(screenName state.DisplayScreenName) wire.SNACMessage {

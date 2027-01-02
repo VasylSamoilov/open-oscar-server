@@ -284,6 +284,7 @@ type MessageRelayer interface {
 type BuddyBroadcaster interface {
 	BroadcastBuddyArrived(ctx context.Context, screenName state.IdentScreenName, userInfo wire.TLVUserInfo) error
 	BroadcastBuddyDeparted(ctx context.Context, screenName state.IdentScreenName) error
+	BroadcastPresence(ctx context.Context, you *state.Session, viewers []state.IdentScreenName) error
 }
 
 // OfflineMessageManager provides offline message storage and retrieval.

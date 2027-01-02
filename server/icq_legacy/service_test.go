@@ -2,6 +2,7 @@ package icq_legacy
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"strconv"
@@ -681,6 +682,38 @@ func TestICQLegacyService_ProcessStatusChange(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Len(t, got.NotifyTargets, tc.wantTargets)
 		})
+	}
+}
+
+func TestICQLegacyService_StatusChangeBroadcastsPresence(t *testing.T) {
+	calls := map[string]func(svc *ICQLegacyService, status uint32) error{
+		"ProcessStatusChange": func(svc *ICQLegacyService, status uint32) error {
+			_, err := svc.ProcessStatusChange(context.Background(), StatusChangeRequest{UIN: 11111, NewStatus: status})
+			return err
+		},
+		"NotifyStatusChange": func(svc *ICQLegacyService, status uint32) error {
+			return svc.NotifyStatusChange(context.Background(), 11111, status)
+		},
+	}
+	for name, call := range calls {
+		for _, status := range []uint32{ICQLegacyStatusAway, ICQLegacyStatusInvisible} {
+			t.Run(fmt.Sprintf("%s status 0x%X", name, status), func(t *testing.T) {
+				session := newTestLegacySession(11111, legacySessionOptOSCARSess)
+				broadcaster := newMockBuddyBroadcaster(t)
+				broadcaster.EXPECT().
+					BroadcastPresence(mock.Anything, session.Instance.Session(), []state.IdentScreenName(nil)).
+					RunAndReturn(func(_ context.Context, you *state.Session, _ []state.IdentScreenName) error {
+						assert.Equal(t, status == ICQLegacyStatusInvisible, you.Invisible())
+						return nil
+					}).Once()
+				svc := &ICQLegacyService{
+					buddyBroadcaster:     broadcaster,
+					legacySessionManager: &LegacySessionManager{sessions: map[uint32]*LegacySession{11111: session}},
+					logger:               slog.Default(),
+				}
+				assert.NoError(t, call(svc, status))
+			})
+		}
 	}
 }
 

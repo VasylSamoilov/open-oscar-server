@@ -1180,12 +1180,8 @@ func (s *ICQLegacyService) ProcessStatusChange(ctx context.Context, req StatusCh
 		}
 	}
 
-	// Also notify OSCAR clients who have this user as a buddy
-	// by broadcasting through the buddy broadcaster
-	screenName := state.NewIdentScreenName(strconv.FormatUint(uint64(req.UIN), 10))
-
-	// Update the legacy session's OSCAR instance status and broadcast
-	// using session.TLVUserInfo() — exactly like OSCAR's SetUserInfoFields does.
+	// Update the status of the OSCAR instance, then notify the OSCAR clients that
+	// have this user as a buddy.
 	statusSession := s.legacySessionManager.GetSession(req.UIN)
 	if statusSession != nil && statusSession.Instance != nil {
 		oscarStatus := mapLegacyStatusToOSCAR(req.NewStatus)
@@ -1196,16 +1192,8 @@ func (s *ICQLegacyService) ProcessStatusChange(ctx context.Context, req StatusCh
 			statusSession.Instance.ClearUserInfoFlag(wire.OServiceUserFlagUnavailable)
 		}
 
-		// Mirror OSCAR's SetUserInfoFields: if invisible, send departure;
-		// otherwise send arrival with updated TLVUserInfo.
-		if statusSession.Instance.Session().Invisible() {
-			if err := s.buddyBroadcaster.BroadcastBuddyDeparted(ctx, screenName); err != nil {
-				s.logger.Debug("ProcessStatusChange: failed to broadcast departure", "err", err)
-			}
-		} else {
-			if err := s.buddyBroadcaster.BroadcastBuddyArrived(ctx, screenName, statusSession.Instance.Session().TLVUserInfo()); err != nil {
-				s.logger.Debug("ProcessStatusChange: failed to broadcast to OSCAR clients", "err", err)
-			}
+		if err := s.buddyBroadcaster.BroadcastPresence(ctx, statusSession.Instance.Session(), nil); err != nil {
+			s.logger.Debug("ProcessStatusChange: failed to broadcast to OSCAR clients", "err", err)
 		}
 	}
 
@@ -1235,17 +1223,8 @@ func (s *ICQLegacyService) NotifyStatusChange(ctx context.Context, uin uint32, s
 			notifySession.Instance.ClearUserInfoFlag(wire.OServiceUserFlagUnavailable)
 		}
 
-		// Invisible: send departure so OSCAR clients see user as offline
-		if status&ICQLegacyStatusInvisible != 0 {
-			if err := s.buddyBroadcaster.BroadcastBuddyDeparted(ctx, screenName); err != nil {
-				s.logger.Debug("NotifyStatusChange: failed to broadcast departure", "err", err)
-			}
-			return nil
-		}
-
-		userInfo := notifySession.Instance.Session().TLVUserInfo()
-		if err := s.buddyBroadcaster.BroadcastBuddyArrived(ctx, screenName, userInfo); err != nil {
-			s.logger.Debug("NotifyStatusChange: failed to broadcast arrival", "err", err)
+		if err := s.buddyBroadcaster.BroadcastPresence(ctx, notifySession.Instance.Session(), nil); err != nil {
+			s.logger.Debug("NotifyStatusChange: failed to broadcast presence", "err", err)
 		}
 		return nil
 	}
